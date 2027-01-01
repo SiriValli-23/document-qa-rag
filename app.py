@@ -126,21 +126,24 @@ def _init_state() -> None:
             st.session_state[key] = val
 
 
-def _get_pipeline(chunk_size: int, chunk_overlap: int, strategy: str):
+def _get_pipeline(chunk_size: int, chunk_overlap: int, strategy: str, api_key: str = ""):
     RAGPipeline = _load_core()
     if RAGPipeline is None:
         return None
 
-    cache_key = (chunk_size, chunk_overlap, strategy)
+    cache_key = (chunk_size, chunk_overlap, strategy, api_key)
     if (
         st.session_state.pipeline is None
         or st.session_state.pipeline_key != cache_key
     ):
+        from core.rag_pipeline import build_llm  # noqa: PLC0415
+        llm = build_llm(api_key=api_key or None)
         st.session_state.pipeline = RAGPipeline(
             persist_directory="./.chroma_ui",
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
             chunk_strategy=strategy,
+            llm=llm,
         )
         st.session_state.pipeline_key = cache_key
         st.session_state.indexed_file = None
@@ -173,6 +176,28 @@ Switch to the **Evaluation** page to measure retrieval quality and compare chunk
 
         st.markdown("### ⚙️ Settings")
 
+        st.markdown("#### 🤖 LLM")
+        # Load from .env if present, allow override in sidebar
+        import os
+        try:
+            from dotenv import load_dotenv
+            load_dotenv()
+        except ImportError:
+            pass
+        env_key = os.getenv("GROQ_API_KEY", "")
+        api_key = st.text_input(
+            "Groq API Key",
+            value=env_key,
+            type="password",
+            placeholder="gsk_...",
+            help="Free key at https://console.groq.com — no credit card needed.",
+        )
+        if api_key:
+            st.success("✅ API key set")
+        else:
+            st.warning("⚠️ No API key — answers will be stubs")
+
+        st.markdown("#### 📄 Chunking")
         strategy = st.selectbox(
             "Chunking strategy",
             options=["overlapping", "fixed"],
@@ -192,18 +217,21 @@ Switch to the **Evaluation** page to measure retrieval quality and compare chunk
             disabled=overlap_disabled,
             help="Applies to overlapping strategy only.",
         )
+
+        st.markdown("#### 🔍 Retrieval")
         top_k = st.slider(
             "Chunks to retrieve (top-k)", min_value=1, max_value=20, value=5
         )
 
         st.markdown("---")
-        st.caption("Model: `all-MiniLM-L6-v2` · DB: ChromaDB")
+        st.caption("Embeddings: `all-MiniLM-L6-v2` · DB: ChromaDB · LLM: Groq")
 
     return {
         "strategy": strategy,
         "chunk_size": chunk_size,
         "chunk_overlap": chunk_overlap if not overlap_disabled else 0,
         "top_k": top_k,
+        "api_key": api_key,
     }
 
 
@@ -232,7 +260,8 @@ def _page_ask(settings: dict) -> None:
         return
 
     pipeline = _get_pipeline(
-        settings["chunk_size"], settings["chunk_overlap"], settings["strategy"]
+        settings["chunk_size"], settings["chunk_overlap"], settings["strategy"],
+        settings["api_key"],
     )
     pipeline.top_k = settings["top_k"]
 
@@ -413,7 +442,8 @@ def _page_evaluation(settings: dict) -> None:
     else:
         if st.button("▶ Run Hit-Rate Evaluation", use_container_width=True, type="primary"):
             pipeline = _get_pipeline(
-                settings["chunk_size"], settings["chunk_overlap"], settings["strategy"]
+                settings["chunk_size"], settings["chunk_overlap"], settings["strategy"],
+                settings["api_key"],
             )
             pipeline.top_k = settings["top_k"]
 
@@ -496,12 +526,14 @@ def _page_evaluation(settings: dict) -> None:
 
             def _factory(strategy_name: str, chunk_size: int, chunk_overlap: int):
                 chunk_strategy = "fixed" if chunk_overlap == 0 else "overlapping"
+                from core.rag_pipeline import build_llm  # noqa: PLC0415
                 p = RAGPipeline(
                     persist_directory=f"./.chroma_eval_{strategy_name}",
                     chunk_size=chunk_size,
                     chunk_overlap=chunk_overlap,
                     chunk_strategy=chunk_strategy,
                     top_k=settings["top_k"],
+                    llm=build_llm(api_key=settings["api_key"] or None),
                 )
                 p.index_file(indexed_path)
                 return p

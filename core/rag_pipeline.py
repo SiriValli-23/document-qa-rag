@@ -6,14 +6,14 @@ Orchestrates the full RAG flow:
   2. Chunk the text         (TextChunker)
   3. Index chunks           (VectorStore)
   4. Retrieve on a query    (VectorStore.query)
-  5. Generate an answer     (LLMBackend — replaceable placeholder)
+  5. Generate an answer     (LLMBackend — swappable)
 
-The LLM layer is intentionally thin: swap LLMBackend for any real model
-(OpenAI, Anthropic, local Ollama, etc.) without touching the rest of
-the pipeline.
+Default backend: GroqLLM (free API, llama-3.3-70b-versatile).
+Fallback: PlaceholderLLM when no API key is available.
 """
 
 import logging
+import os
 import textwrap
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# LLM abstraction — replace PlaceholderLLM with any real backend
+# LLM abstraction
 # ---------------------------------------------------------------------------
 
 
@@ -41,34 +41,100 @@ class LLMBackend(ABC):
 
 
 class PlaceholderLLM(LLMBackend):
-    """Stand-in backend that returns a formatted stub answer.
+    """Stub backend — used only when no API key is configured.
 
-    Replace this class (or pass a different LLMBackend to RAGPipeline)
-    when integrating a real language model.
-
-    Example replacements:
-        class OpenAIBackend(LLMBackend):
-            def generate(self, prompt: str) -> str:
-                response = openai.chat.completions.create(
-                    model="gpt-4o",
-                    messages=[{"role": "user", "content": prompt}],
-                )
-                return response.choices[0].message.content
-
-        class OllamaBackend(LLMBackend):
-            def generate(self, prompt: str) -> str:
-                import ollama
-                return ollama.chat(model="llama3", messages=[
-                    {"role": "user", "content": prompt}
-                ])["message"]["content"]
+    Returns a clear message telling the user to add a Groq API key.
     """
 
     def generate(self, prompt: str) -> str:  # noqa: ARG002
         return (
-            "[PlaceholderLLM] Replace this backend with a real LLM "
-            "to get a generated answer. The retrieved context has been "
-            "passed to the prompt correctly."
+            "⚠️ No LLM is configured. To get real answers:\n\n"
+            "1. Get a free API key at https://console.groq.com\n"
+            "2. Enter it in the sidebar under **LLM Settings**, or\n"
+            "3. Create a `.env` file in the project root with:\n"
+            "   `GROQ_API_KEY=your_key_here`\n\n"
+            "The retrieval pipeline is working correctly — "
+            "only the answer generation step needs the key."
         )
+
+
+class GroqLLM(LLMBackend):
+    """LLM backend using the Groq API (free tier, no credit card required).
+
+    Supported models (fast & free):
+        llama-3.3-70b-versatile  — best quality (default)
+        llama-3.1-8b-instant     — fastest
+        mixtral-8x7b-32768       — long context
+
+    Get a free API key at: https://console.groq.com
+    """
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "llama-3.3-70b-versatile",
+        temperature: float = 0.2,
+        max_tokens: int = 1024,
+    ):
+        """
+        Args:
+            api_key:     Groq API key. Falls back to GROQ_API_KEY env var.
+            model:       Groq model name.
+            temperature: Sampling temperature (lower = more factual).
+            max_tokens:  Maximum tokens in the generated answer.
+        """
+        try:
+            from groq import Groq  # noqa: PLC0415
+        except ImportError as exc:
+            raise ImportError(
+                "groq package not installed. Run: pip install groq"
+            ) from exc
+
+        resolved_key = api_key or os.getenv("GROQ_API_KEY", "")
+        if not resolved_key:
+            raise ValueError(
+                "Groq API key not found. Pass api_key= or set GROQ_API_KEY "
+                "in your environment or .env file."
+            )
+
+        self._client = Groq(api_key=resolved_key)
+        self.model = model
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        logger.info("GroqLLM initialised (model=%s).", model)
+
+    def generate(self, prompt: str) -> str:
+        response = self._client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
+        )
+        return response.choices[0].message.content
+
+
+def build_llm(api_key: Optional[str] = None) -> LLMBackend:
+    """Return a GroqLLM if a key is available, otherwise PlaceholderLLM.
+
+    Checks (in order):
+        1. The api_key argument passed directly.
+        2. The GROQ_API_KEY environment variable.
+        3. A .env file in the current working directory.
+    """
+    # Try loading from .env if python-dotenv is available.
+    try:
+        from dotenv import load_dotenv  # noqa: PLC0415
+        load_dotenv()
+    except ImportError:
+        pass
+
+    resolved = api_key or os.getenv("GROQ_API_KEY", "")
+    if resolved:
+        try:
+            return GroqLLM(api_key=resolved)
+        except Exception as exc:
+            logger.warning("Could not initialise GroqLLM: %s. Using placeholder.", exc)
+    return PlaceholderLLM()
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +206,7 @@ class RAGPipeline:
             llm:               LLMBackend instance. Defaults to PlaceholderLLM.
         """
         self.top_k = top_k
-        self.llm = llm or PlaceholderLLM()
+        self.llm = llm or build_llm()
 
         self._loader = PDFLoader()
         self._chunker = TextChunker(

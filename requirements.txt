@@ -17,3 +17,8 @@ numpy>=1.26.0,<2.0.0  # chromadb + sentence-transformers compatibility
 # ── UI (Streamlit) ────────────────────────────────────────────────────────────
 
 streamlit>=1.35.0,<2.0.0
+
+# ── LLM backend ───────────────────────────────────────────────────────────────
+
+groq>=0.9.0                # Groq API client (free tier — https://console.groq.com)
+python-dotenv>=1.0.0       # Load GROQ_API_KEY from .env file
