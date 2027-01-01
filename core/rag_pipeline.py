@@ -45,7 +45,7 @@ class GroqLLM(LLMBackend):
     """
 
     def __init__(self, api_key: Optional[str] = None,
-                 model: str = "llama-3.3-70b-versatile",
+                 model: str = "openai/gpt-oss-120b",
                  temperature: float = 0.2,
                  max_tokens: int = 1024):
         """Initialise the Groq client with an API key."""

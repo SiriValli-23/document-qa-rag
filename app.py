@@ -85,7 +85,7 @@ def init_session_state() -> None:
 
 
 def get_or_create_pipeline(chunk_size: int, chunk_overlap: int,
-                            strategy: str, api_key: str):
+                            strategy: str, api_key: str, model: str = "openai/gpt-oss-120b"):
     """Return a cached RAGPipeline, rebuilding only when settings change.
 
     Args:
@@ -93,6 +93,7 @@ def get_or_create_pipeline(chunk_size: int, chunk_overlap: int,
         chunk_overlap: Overlap characters.
         strategy:      'fixed' or 'overlapping'.
         api_key:       Groq API key string.
+        model:         Groq model name to use for generation.
 
     Returns:
         A configured RAGPipeline, or None if core is unavailable.
@@ -100,15 +101,22 @@ def get_or_create_pipeline(chunk_size: int, chunk_overlap: int,
     RAGPipeline = load_pipeline_class()
     if RAGPipeline is None:
         return None
-    cache_key = (chunk_size, chunk_overlap, strategy, api_key)
+    cache_key = (chunk_size, chunk_overlap, strategy, api_key, model)
     if st.session_state.pipeline is None or st.session_state.pipeline_key != cache_key:
-        from core.rag_pipeline import build_llm
+        from core.rag_pipeline import GroqLLM, PlaceholderLLM
+        if api_key:
+            try:
+                llm = GroqLLM(api_key=api_key, model=model)
+            except Exception:
+                llm = PlaceholderLLM()
+        else:
+            llm = PlaceholderLLM()
         st.session_state.pipeline = RAGPipeline(
             persist_directory="./.chroma_ui",
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
             chunk_strategy=strategy,
-            llm=build_llm(api_key=api_key or None),
+            llm=llm,
         )
         st.session_state.pipeline_key = cache_key
         st.session_state.indexed_file = None
@@ -150,6 +158,18 @@ def render_sidebar() -> dict:
         else:
             st.warning("⚠️ No key — answers will be stubs")
 
+        model = st.selectbox(
+            "Model",
+            options=[
+                "openai/gpt-oss-120b",
+                "openai/gpt-oss-20b",
+                "qwen/qwen3.8-27b",
+                "allam-2-7b",
+            ],
+            index=0,
+            help="Models available on your Groq account.",
+        )
+
         st.markdown("**📄 Chunking**")
         strategy = st.selectbox("Strategy", ["overlapping", "fixed"])
         chunk_size = st.slider("Chunk size (chars)", 100, 2000, 500, 50)
@@ -171,6 +191,7 @@ def render_sidebar() -> dict:
         "chunk_overlap": 0 if strategy == "fixed" else chunk_overlap,
         "top_k": top_k,
         "api_key": api_key,
+        "model": model,
     }
 
 
@@ -265,7 +286,7 @@ def page_ask(settings: dict) -> None:
 
     pipeline = get_or_create_pipeline(
         settings["chunk_size"], settings["chunk_overlap"],
-        settings["strategy"], settings["api_key"],
+        settings["strategy"], settings["api_key"], settings["model"],
     )
     pipeline.top_k = settings["top_k"]
 
@@ -362,7 +383,7 @@ def page_evaluation(settings: dict) -> None:
     elif st.button("▶ Run Evaluation", type="primary", use_container_width=True):
         pipeline = get_or_create_pipeline(
             settings["chunk_size"], settings["chunk_overlap"],
-            settings["strategy"], settings["api_key"],
+            settings["strategy"], settings["api_key"], settings["model"],
         )
         pipeline.top_k = settings["top_k"]
 
@@ -412,14 +433,21 @@ def page_evaluation(settings: dict) -> None:
             st.warning("⚠️ Upload a PDF on the Ask page first.")
         else:
             def factory(name: str, size: int, overlap: int):
-                from core.rag_pipeline import build_llm
+                from core.rag_pipeline import GroqLLM, PlaceholderLLM
+                if settings["api_key"]:
+                    try:
+                        llm = GroqLLM(api_key=settings["api_key"], model=settings["model"])
+                    except Exception:
+                        llm = PlaceholderLLM()
+                else:
+                    llm = PlaceholderLLM()
                 p = RAGPipeline(
                     persist_directory=f"./.chroma_eval_{name}",
                     chunk_size=size,
                     chunk_overlap=overlap,
                     chunk_strategy="fixed" if overlap == 0 else "overlapping",
                     top_k=settings["top_k"],
-                    llm=build_llm(api_key=settings["api_key"] or None),
+                    llm=llm,
                 )
                 p.index_file(indexed_path)
                 return p
