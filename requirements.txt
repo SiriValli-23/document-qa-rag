@@ -1,5 +1,4 @@
-# Core RAG Engine dependencies
-# Pin minor versions for reproducibility; adjust as needed.
+# ── Core RAG Engine ──────────────────────────────────────────────────────────
 
 # PDF parsing
 pdfplumber>=0.10.0,<1.0.0
@@ -14,3 +13,7 @@ chromadb>=0.5.0,<1.0.0
 torch>=2.2.0          # sentence-transformers backend
 transformers>=4.40.0  # tokeniser & model loading
 numpy>=1.26.0,<2.0.0  # chromadb + sentence-transformers compatibility
+
+# ── UI (Streamlit) ────────────────────────────────────────────────────────────
+
+streamlit>=1.35.0,<2.0.0
