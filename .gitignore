@@ -1,0 +1,17 @@
+# Environment — never commit your API key
+.env
+
+# Virtual environment
+.venv/
+
+# ChromaDB data
+.chroma_*/
+chroma_db/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Uploaded PDFs (user data)
+data/pdfs/*.pdf

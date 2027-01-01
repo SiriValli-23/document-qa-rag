@@ -1,147 +1,154 @@
-"""
-pdf_loader.py
-
-Handles loading PDF files and extracting their text content.
-Supports loading a single file or an entire directory of PDFs.
-"""
-
-import logging
-from pathlib import Path
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List
 
 import pdfplumber
 
-logger = logging.getLogger(__name__)
-
 
 @dataclass
 class Document:
-    """Represents the extracted content of a single PDF."""
+    """Text content extracted from a single PDF file."""
 
-    source: str                   # Absolute path to the original file.
-    filename: str                 # Bare filename (e.g. "report.pdf").
-    pages: List[str] = field(default_factory=list)   # Per-page text.
-    full_text: str = ""           # Concatenated text of all pages.
+    source: str
+    filename: str
+    pages: List[str] = field(default_factory=list)
+    full_text: str = ""
     page_count: int = 0
 
 
+def validate_pdf_path(path: Path) -> None:
+    """Raise if path does not exist or is not a PDF file."""
+    if not path.exists():
+        raise FileNotFoundError(f"File not found: {path}")
+    if path.suffix.lower() != ".pdf":
+        raise ValueError(f"Expected a .pdf file, got: {path.name}")
+
+
+def clean_page_text(text: str) -> str:
+    """Strip leading/trailing whitespace and collapse consecutive blank lines."""
+    lines = text.splitlines()
+    cleaned: List[str] = []
+    prev_blank = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped:
+            cleaned.append(stripped)
+            prev_blank = False
+        elif not prev_blank:
+            cleaned.append("")
+            prev_blank = True
+    return "\n".join(cleaned).strip()
+
+
+def extract_pages(path: Path) -> List[str]:
+    """Open a PDF and return per-page text, cleaning each page."""
+    with pdfplumber.open(path) as pdf:
+        return [clean_page_text(page.extract_text() or "") for page in pdf.pages]
+
+
+def pages_to_document(path: Path, pages: List[str]) -> Document:
+    """Combine extracted pages into a Document dataclass."""
+    full_text = "\n\n".join(p for p in pages if p)
+    return Document(
+        source=str(path),
+        filename=path.name,
+        pages=pages,
+        full_text=full_text,
+        page_count=len(pages),
+    )
+
+
+def load_pdf(path: str | Path) -> Document:
+    """Load a single PDF file and return its extracted text as a Document.
+
+    Args:
+        path: Path to the PDF file.
+
+    Returns:
+        Document with per-page text, full text, and metadata.
+
+    Raises:
+        FileNotFoundError: If the file does not exist.
+        ValueError: If the path does not point to a PDF.
+    """
+    resolved = Path(path).resolve()
+    validate_pdf_path(resolved)
+    pages = extract_pages(resolved)
+    return pages_to_document(resolved, pages)
+
+
+def load_pdf_directory(directory: str | Path) -> List[Document]:
+    """Load all PDF files found directly inside a directory.
+
+    Args:
+        directory: Folder containing PDF files.
+
+    Returns:
+        List of Documents. Files that fail to parse are skipped silently.
+
+    Raises:
+        NotADirectoryError: If the path is not a directory.
+    """
+    resolved = Path(directory).resolve()
+    if not resolved.is_dir():
+        raise NotADirectoryError(f"Not a directory: {resolved}")
+    docs: List[Document] = []
+    for pdf_path in sorted(resolved.glob("*.pdf")):
+        try:
+            docs.append(load_pdf(pdf_path))
+        except Exception:
+            pass
+    return docs
+
+
+def run_tests() -> None:
+    """Run self-contained tests for pdf_loader and report pass/fail."""
+    import tempfile, os
+
+    results = []
+
+    path = Path("/nonexistent/file.pdf")
+    try:
+        load_pdf(path)
+        results.append(("missing file raises FileNotFoundError", False))
+    except FileNotFoundError:
+        results.append(("missing file raises FileNotFoundError", True))
+
+    with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as f:
+        f.write(b"not a pdf")
+        tmp = f.name
+    try:
+        load_pdf(tmp)
+        results.append(("non-pdf extension raises ValueError", False))
+    except ValueError:
+        results.append(("non-pdf extension raises ValueError", True))
+    finally:
+        os.unlink(tmp)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        docs = load_pdf_directory(tmpdir)
+        results.append(("empty directory returns []", docs == []))
+
+    try:
+        load_pdf_directory("/nonexistent/dir")
+        results.append(("bad directory raises NotADirectoryError", False))
+    except NotADirectoryError:
+        results.append(("bad directory raises NotADirectoryError", True))
+
+    cleaned = clean_page_text("  hello  \n\n\n  world  ")
+    results.append(("clean_page_text collapses blanks", cleaned == "hello\n\nworld"))
+
+    for name, passed in results:
+        print(f"{'PASS' if passed else 'FAIL'}: {name}")
+
+
 class PDFLoader:
-    """Load one or more PDF files and extract their text."""
-
-    def __init__(self, strip_whitespace: bool = True):
-        """
-        Args:
-            strip_whitespace: Collapse consecutive blank lines and strip
-                              leading/trailing whitespace from each page.
-        """
-        self.strip_whitespace = strip_whitespace
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+    """Thin wrapper around load_pdf / load_pdf_directory for pipeline compatibility."""
 
     def load_file(self, path: str | Path) -> Document:
-        """Extract text from a single PDF file.
-
-        Args:
-            path: Path to the PDF file.
-
-        Returns:
-            A Document containing per-page text and the concatenated
-            full text.
-
-        Raises:
-            FileNotFoundError: If the file does not exist.
-            ValueError: If the file is not a PDF.
-        """
-        path = Path(path).resolve()
-        self._validate_path(path)
-
-        logger.info("Loading PDF: %s", path)
-        pages: List[str] = []
-
-        with pdfplumber.open(path) as pdf:
-            for i, page in enumerate(pdf.pages):
-                text = page.extract_text() or ""
-                if self.strip_whitespace:
-                    text = self._clean(text)
-                pages.append(text)
-                logger.debug("  Page %d: %d characters", i + 1, len(text))
-
-        full_text = "\n\n".join(p for p in pages if p)
-        doc = Document(
-            source=str(path),
-            filename=path.name,
-            pages=pages,
-            full_text=full_text,
-            page_count=len(pages),
-        )
-        logger.info(
-            "Loaded '%s': %d pages, %d total characters",
-            doc.filename,
-            doc.page_count,
-            len(doc.full_text),
-        )
-        return doc
+        """Load a single PDF. See load_pdf for full docs."""
+        return load_pdf(path)
 
     def load_directory(self, directory: str | Path) -> List[Document]:
-        """Load every PDF found directly inside *directory*.
-
-        Args:
-            directory: Path to a folder containing PDF files.
-
-        Returns:
-            List of Documents, one per PDF. Files that fail to parse are
-            skipped with a warning rather than raising.
-        """
-        directory = Path(directory).resolve()
-        if not directory.is_dir():
-            raise NotADirectoryError(f"Not a directory: {directory}")
-
-        pdf_paths = sorted(directory.glob("*.pdf"))
-        if not pdf_paths:
-            logger.warning("No PDF files found in %s", directory)
-            return []
-
-        documents: List[Document] = []
-        for pdf_path in pdf_paths:
-            try:
-                documents.append(self.load_file(pdf_path))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Skipping '%s': %s", pdf_path.name, exc)
-
-        logger.info(
-            "Loaded %d of %d PDFs from '%s'",
-            len(documents),
-            len(pdf_paths),
-            directory,
-        )
-        return documents
-
-    # ------------------------------------------------------------------
-    # Private helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _validate_path(path: Path) -> None:
-        if not path.exists():
-            raise FileNotFoundError(f"File not found: {path}")
-        if path.suffix.lower() != ".pdf":
-            raise ValueError(f"Expected a .pdf file, got: {path.name}")
-
-    @staticmethod
-    def _clean(text: str) -> str:
-        """Strip leading/trailing whitespace and collapse blank lines."""
-        lines = text.splitlines()
-        cleaned: List[str] = []
-        prev_blank = False
-        for line in lines:
-            stripped = line.strip()
-            if stripped:
-                cleaned.append(stripped)
-                prev_blank = False
-            elif not prev_blank:
-                cleaned.append("")
-                prev_blank = True
-        return "\n".join(cleaned).strip()
+        """Load all PDFs in a directory. See load_pdf_directory for full docs."""
+        return load_pdf_directory(directory)
