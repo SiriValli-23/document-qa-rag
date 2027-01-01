@@ -16,32 +16,90 @@ import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import Optional
 
 import streamlit as st
 
-# ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Page config (must be the very first Streamlit call)
-# ---------------------------------------------------------------------------
+# Must be the very first Streamlit call.
 st.set_page_config(
-    page_title="Document Q&A",
+    page_title="Document Q&A — RAG System",
     page_icon="📄",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 # ---------------------------------------------------------------------------
-# Lazy import of core — graceful degradation if not yet installed
+# Custom CSS — polished look
+# ---------------------------------------------------------------------------
+st.markdown(
+    """
+    <style>
+    /* Main title */
+    .rag-title {
+        font-size: 2.4rem;
+        font-weight: 700;
+        color: #1f77b4;
+        margin-bottom: 0;
+    }
+    .rag-subtitle {
+        font-size: 1.05rem;
+        color: #555;
+        margin-top: 0.2rem;
+        margin-bottom: 1.5rem;
+    }
+    /* Answer card */
+    .answer-card {
+        background: #f0f7ff;
+        border-left: 5px solid #1f77b4;
+        border-radius: 8px;
+        padding: 1.2rem 1.5rem;
+        margin: 0.8rem 0;
+        font-size: 1.05rem;
+        line-height: 1.7;
+    }
+    /* Chunk card */
+    .chunk-card {
+        background: #fafafa;
+        border: 1px solid #e0e0e0;
+        border-radius: 6px;
+        padding: 0.9rem 1.1rem;
+        margin: 0.5rem 0;
+        font-size: 0.93rem;
+    }
+    .chunk-meta {
+        font-size: 0.8rem;
+        color: #888;
+        margin-bottom: 0.4rem;
+    }
+    /* Source badge */
+    .source-badge {
+        display: inline-block;
+        background: #e8f4ea;
+        color: #2e7d32;
+        border-radius: 4px;
+        padding: 2px 10px;
+        font-size: 0.85rem;
+        margin: 2px 4px;
+    }
+    /* Section divider */
+    .section-divider {
+        border: none;
+        border-top: 1px solid #e8e8e8;
+        margin: 1.5rem 0;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ---------------------------------------------------------------------------
+# Core import helper
 # ---------------------------------------------------------------------------
 
 def _load_core():
-    """Import and return RAGPipeline, or None if the package is missing."""
     try:
         from core import RAGPipeline  # noqa: PLC0415
         return RAGPipeline
@@ -50,14 +108,16 @@ def _load_core():
 
 
 # ---------------------------------------------------------------------------
-# Session-state helpers
+# Session state
 # ---------------------------------------------------------------------------
 
 def _init_state() -> None:
     defaults = {
         "pipeline": None,
+        "pipeline_key": None,
         "indexed_file": None,
-        "chat_history": [],        # list of {"question": str, "result": RAGResult}
+        "indexed_tmp_path": None,   # persisted so strategy comparison can re-index
+        "chat_history": [],
         "eval_results": None,
         "strategy_results": None,
     }
@@ -67,7 +127,6 @@ def _init_state() -> None:
 
 
 def _get_pipeline(chunk_size: int, chunk_overlap: int, strategy: str):
-    """Return a cached RAGPipeline, rebuilding it when settings change."""
     RAGPipeline = _load_core()
     if RAGPipeline is None:
         return None
@@ -75,7 +134,7 @@ def _get_pipeline(chunk_size: int, chunk_overlap: int, strategy: str):
     cache_key = (chunk_size, chunk_overlap, strategy)
     if (
         st.session_state.pipeline is None
-        or st.session_state.get("_pipeline_key") != cache_key
+        or st.session_state.pipeline_key != cache_key
     ):
         st.session_state.pipeline = RAGPipeline(
             persist_directory="./.chroma_ui",
@@ -83,27 +142,42 @@ def _get_pipeline(chunk_size: int, chunk_overlap: int, strategy: str):
             chunk_overlap=chunk_overlap,
             chunk_strategy=strategy,
         )
-        st.session_state["_pipeline_key"] = cache_key
-        st.session_state.indexed_file = None  # new pipeline = nothing indexed yet
-
+        st.session_state.pipeline_key = cache_key
+        st.session_state.indexed_file = None
+        st.session_state.indexed_tmp_path = None
     return st.session_state.pipeline
 
 
 # ---------------------------------------------------------------------------
-# Sidebar
+# Sidebar — instructions + settings
 # ---------------------------------------------------------------------------
 
 def _sidebar() -> dict:
-    """Render sidebar controls and return the active settings."""
     with st.sidebar:
-        st.title("⚙️ Settings")
+        st.markdown("## 📄 Document Q&A")
+        st.markdown("*RAG-powered PDF question answering*")
+        st.markdown("---")
 
-        st.subheader("Chunking")
+        st.markdown("### 📋 How to use")
+        st.markdown(
+            """
+1. **Upload** a PDF on the *Ask a Question* page.
+2. Wait for the indexing success message.
+3. **Type** your question and click **Get Answer**.
+4. View the answer and the source chunks used.
+
+Switch to the **Evaluation** page to measure retrieval quality and compare chunking strategies.
+            """
+        )
+        st.markdown("---")
+
+        st.markdown("### ⚙️ Settings")
+
         strategy = st.selectbox(
-            "Strategy",
+            "Chunking strategy",
             options=["overlapping", "fixed"],
             index=0,
-            help="How the document text is split into chunks.",
+            help="How document text is split into chunks.",
         )
         chunk_size = st.slider(
             "Chunk size (chars)", min_value=100, max_value=2000, value=500, step=50
@@ -116,16 +190,14 @@ def _sidebar() -> dict:
             value=0 if overlap_disabled else 50,
             step=10,
             disabled=overlap_disabled,
-            help="Only applies to the overlapping strategy.",
+            help="Applies to overlapping strategy only.",
         )
-
-        st.subheader("Retrieval")
         top_k = st.slider(
             "Chunks to retrieve (top-k)", min_value=1, max_value=20, value=5
         )
 
         st.markdown("---")
-        st.caption("Core RAG engine: `feature/core-rag`")
+        st.caption("Model: `all-MiniLM-L6-v2` · DB: ChromaDB")
 
     return {
         "strategy": strategy,
@@ -140,13 +212,22 @@ def _sidebar() -> dict:
 # ---------------------------------------------------------------------------
 
 def _page_ask(settings: dict) -> None:
-    st.header("📄 Ask a Question")
+    # Title & description
+    st.markdown('<p class="rag-title">📄 Document Q&A System</p>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="rag-subtitle">'
+        "Upload a PDF and ask questions — answers are grounded entirely in your document, "
+        "with source citations so you can verify every response."
+        "</p>",
+        unsafe_allow_html=True,
+    )
+    st.markdown('<hr class="section-divider">', unsafe_allow_html=True)
 
     RAGPipeline = _load_core()
     if RAGPipeline is None:
         st.error(
-            "The `core` package is not installed. "
-            "Install dependencies from `requirements.txt` and try again."
+            "⚠️ The `core` package could not be imported. "
+            "Run `pip install -r requirements.txt` and restart the app."
         )
         return
 
@@ -155,96 +236,114 @@ def _page_ask(settings: dict) -> None:
     )
     pipeline.top_k = settings["top_k"]
 
-    # --- PDF upload ---
-    st.subheader("1. Upload a PDF")
+    # ── Step 1: Upload ──────────────────────────────────────────────
+    st.markdown("### 1️⃣ Upload your PDF")
     uploaded = st.file_uploader(
-        "Choose a PDF file", type=["pdf"], label_visibility="collapsed"
+        "Choose a PDF file",
+        type=["pdf"],
+        label_visibility="collapsed",
+        help="Only PDF files are supported.",
     )
 
     if uploaded is not None:
         already_indexed = st.session_state.indexed_file == uploaded.name
         if not already_indexed:
-            with st.spinner(f"Indexing **{uploaded.name}** …"):
-                with tempfile.NamedTemporaryFile(
-                    delete=False, suffix=".pdf"
-                ) as tmp:
-                    tmp.write(uploaded.read())
-                    tmp_path = tmp.name
+            with st.spinner(f"⏳ Indexing **{uploaded.name}** — please wait …"):
+                # Write to a persistent temp file (needed later for strategy comparison).
+                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+                tmp.write(uploaded.read())
+                tmp.close()
+                tmp_path = tmp.name
+
                 try:
                     n_chunks = pipeline.index_file(tmp_path)
                     st.session_state.indexed_file = uploaded.name
+                    st.session_state.indexed_tmp_path = tmp_path
                     st.session_state.chat_history = []
                     st.success(
-                        f"✅ Indexed **{uploaded.name}** into **{n_chunks}** chunks."
+                        f"✅ **{uploaded.name}** indexed successfully — "
+                        f"**{n_chunks} chunks** stored in the vector database."
                     )
                 except Exception as exc:
-                    st.error(f"Failed to index file: {exc}")
+                    os.unlink(tmp_path)
+                    st.error(f"❌ Failed to index file: {exc}")
                     logger.exception("Indexing error")
                     return
-                finally:
-                    os.unlink(tmp_path)
         else:
-            st.info(f"**{uploaded.name}** is already indexed.")
+            st.info(f"ℹ️ **{uploaded.name}** is already indexed and ready.")
 
-    # --- Question input ---
-    st.subheader("2. Ask a Question")
+    st.markdown('<hr class="section-divider">', unsafe_allow_html=True)
+
+    # ── Step 2: Question ────────────────────────────────────────────
+    st.markdown("### 2️⃣ Ask a Question")
     with st.form("question_form", clear_on_submit=True):
         question = st.text_input(
             "Your question",
-            placeholder="e.g. What are the main findings of this report?",
+            placeholder="e.g. What are the main findings of this document?",
+            label_visibility="collapsed",
         )
-        submitted = st.form_submit_button("Ask ➜", use_container_width=True)
+        submitted = st.form_submit_button(
+            "🔍 Get Answer", use_container_width=True, type="primary"
+        )
 
     if submitted:
         if not question.strip():
-            st.warning("Please enter a question.")
+            st.warning("⚠️ Please enter a question before clicking Get Answer.")
         elif st.session_state.indexed_file is None:
-            st.warning("Please upload and index a PDF first.")
+            st.warning("⚠️ Please upload a PDF first.")
         else:
-            with st.spinner("Retrieving and generating answer …"):
+            with st.spinner("🔎 Retrieving relevant chunks and generating answer …"):
                 try:
                     result = pipeline.ask(question)
                     st.session_state.chat_history.insert(
                         0, {"question": question, "result": result}
                     )
                 except Exception as exc:
-                    st.error(f"Error: {exc}")
+                    st.error(f"❌ Error: {exc}")
                     logger.exception("Ask error")
 
-    # --- Answer display ---
+    # ── Step 3: Answer display ──────────────────────────────────────
     if st.session_state.chat_history:
-        st.subheader("3. Answer")
+        st.markdown('<hr class="section-divider">', unsafe_allow_html=True)
+        st.markdown("### 3️⃣ Answers")
+
         for entry in st.session_state.chat_history:
             q = entry["question"]
             r = entry["result"]
 
-            with st.container():
-                st.markdown(f"**Q: {q}**")
+            st.markdown(f"**❓ {q}**")
 
-                with st.expander("📝 Answer", expanded=True):
-                    st.write(r.answer)
+            # Answer card
+            st.markdown(
+                f'<div class="answer-card">{r.answer}</div>',
+                unsafe_allow_html=True,
+            )
 
-                with st.expander(
-                    f"🔍 Retrieved Chunks ({len(r.retrieved_chunks)})", expanded=False
-                ):
-                    for i, chunk in enumerate(r.retrieved_chunks, 1):
-                        source_label = Path(chunk.source).name if chunk.source else "unknown"
+            # Source chunks
+            with st.expander(f"🔍 View Source Chunks ({len(r.retrieved_chunks)})", expanded=False):
+                for i, chunk in enumerate(r.retrieved_chunks, 1):
+                    source_label = Path(chunk.source).name if chunk.source else "unknown"
+                    st.markdown(
+                        f'<div class="chunk-card">'
+                        f'<div class="chunk-meta">Chunk {i} &nbsp;·&nbsp; '
+                        f'<b>{source_label}</b> &nbsp;·&nbsp; '
+                        f'index {chunk.chunk_index} &nbsp;·&nbsp; '
+                        f'distance {chunk.distance:.4f}</div>'
+                        f'{chunk.text}'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+            # Sources
+            if r.sources:
+                with st.expander("📂 Sources", expanded=False):
+                    for src in r.sources:
                         st.markdown(
-                            f"**Chunk {i}** &nbsp;·&nbsp; "
-                            f"`{source_label}` &nbsp;·&nbsp; "
-                            f"chunk index {chunk.chunk_index} &nbsp;·&nbsp; "
-                            f"distance `{chunk.distance:.4f}`"
+                            f'<span class="source-badge">📄 {Path(src).name}</span>',
+                            unsafe_allow_html=True,
                         )
-                        st.text(chunk.text)
-                        if i < len(r.retrieved_chunks):
-                            st.markdown("---")
 
-                if r.sources:
-                    with st.expander("📂 Sources", expanded=False):
-                        for src in r.sources:
-                            st.markdown(f"- `{Path(src).name}`")
-
-                st.markdown("---")
+            st.markdown('<hr class="section-divider">', unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
@@ -252,18 +351,25 @@ def _page_ask(settings: dict) -> None:
 # ---------------------------------------------------------------------------
 
 def _page_evaluation(settings: dict) -> None:
-    st.header("📊 Evaluation")
+    st.markdown('<p class="rag-title">📊 Evaluation Dashboard</p>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="rag-subtitle">'
+        "Measure retrieval quality and compare chunking strategies against a labelled dataset."
+        "</p>",
+        unsafe_allow_html=True,
+    )
+    st.markdown('<hr class="section-divider">', unsafe_allow_html=True)
 
     try:
         from evaluation import EvaluationDataset, EvaluationMetrics  # noqa: PLC0415
     except ImportError:
-        st.error("The `evaluation` package could not be imported.")
+        st.error("❌ The `evaluation` package could not be imported.")
         return
 
     RAGPipeline = _load_core()
 
-    # --- Dataset overview ---
-    st.subheader("Dataset Overview")
+    # ── Dataset overview ────────────────────────────────────────────
+    st.markdown("### 📁 Evaluation Dataset")
     try:
         dataset = EvaluationDataset()
         summary = dataset.summary()
@@ -275,37 +381,37 @@ def _page_evaluation(settings: dict) -> None:
 
         with st.expander("Sample breakdown by category"):
             for cat, count in summary["samples_per_category"].items():
-                st.markdown(f"- **{cat}**: {count}")
+                st.markdown(f"- **{cat.capitalize()}**: {count} samples")
 
-        with st.expander("Browse evaluation samples"):
+        with st.expander("Browse all evaluation samples"):
             for sample in dataset:
                 st.markdown(f"**[{sample.id}]** {sample.question}")
-                st.caption(f"Category: {sample.category} · Source: {sample.source_document}")
-                st.text(f"Expected answer: {sample.expected_answer[:200]}…")
-                st.markdown("---")
+                st.caption(
+                    f"Category: `{sample.category}` · Source: `{sample.source_document}`"
+                )
+                st.markdown(
+                    f'<div class="chunk-card">{sample.expected_answer[:250]}…</div>',
+                    unsafe_allow_html=True,
+                )
+                st.markdown("")
 
     except Exception as exc:
-        st.error(f"Could not load evaluation dataset: {exc}")
+        st.error(f"❌ Could not load evaluation dataset: {exc}")
         return
 
-    # --- Hit rate evaluation ---
-    st.subheader("Retrieval Hit Rate")
+    st.markdown('<hr class="section-divider">', unsafe_allow_html=True)
+
+    # ── Hit rate evaluation ─────────────────────────────────────────
+    st.markdown("### 🎯 Retrieval Hit Rate")
+    st.markdown(
+        "A **hit** means at least one expected source passage (≥ 80 % token overlap) "
+        "was found among the retrieved chunks. Hit rate = hits ÷ total samples."
+    )
 
     if RAGPipeline is None:
-        st.warning(
-            "The `core` package is not available. "
-            "Hit-rate evaluation requires an indexed pipeline."
-        )
+        st.warning("⚠️ Core package required. Install dependencies and restart.")
     else:
-        with st.expander("ℹ️ What is hit rate?"):
-            st.markdown(
-                "A retrieval **hit** occurs when at least one expected source "
-                "passage from a sample is found (≥ 80 % token overlap) among "
-                "the chunks the pipeline retrieves. "
-                "**Hit rate** is the fraction of samples that are hits."
-            )
-
-        if st.button("▶ Run hit-rate evaluation", use_container_width=True):
+        if st.button("▶ Run Hit-Rate Evaluation", use_container_width=True, type="primary"):
             pipeline = _get_pipeline(
                 settings["chunk_size"], settings["chunk_overlap"], settings["strategy"]
             )
@@ -313,8 +419,7 @@ def _page_evaluation(settings: dict) -> None:
 
             if pipeline.indexed_chunk_count == 0:
                 st.warning(
-                    "No documents are indexed. "
-                    "Go to **Ask a Question** and upload a PDF first."
+                    "⚠️ No documents indexed. Upload a PDF on the **Ask a Question** page first."
                 )
             else:
                 metrics = EvaluationMetrics(dataset)
@@ -328,12 +433,12 @@ def _page_evaluation(settings: dict) -> None:
                         ],
                     }
 
-                with st.spinner("Evaluating …"):
+                with st.spinner("⏳ Evaluating all samples …"):
                     try:
                         eval_results = metrics.retrieval_hit_rate(_ask_fn)
                         st.session_state.eval_results = eval_results
                     except Exception as exc:
-                        st.error(f"Evaluation failed: {exc}")
+                        st.error(f"❌ Evaluation failed: {exc}")
                         logger.exception("Evaluation error")
 
         if st.session_state.eval_results:
@@ -348,39 +453,46 @@ def _page_evaluation(settings: dict) -> None:
                     icon = "✅" if sr.hit else "❌"
                     st.markdown(
                         f"{icon} **{sr.sample_id}** — {sr.question[:80]}  \n"
-                        f"F1: `{sr.answer_f1}` · Latency: `{sr.latency_seconds}s`"
+                        f"Answer F1: `{sr.answer_f1}` &nbsp;·&nbsp; "
+                        f"Latency: `{sr.latency_seconds}s`"
                     )
 
-    # --- Chunking strategy comparison ---
-    st.subheader("Chunking Strategy Comparison")
+    st.markdown('<hr class="section-divider">', unsafe_allow_html=True)
 
-    if RAGPipeline is None:
-        st.info("Core package required for strategy comparison.")
-        return
+    # ── Strategy comparison ─────────────────────────────────────────
+    st.markdown("### ⚖️ Chunking Strategy Comparison")
+    st.markdown(
+        "Compares five chunking configurations on hit rate, answer F1, and latency. "
+        "Requires a PDF to be indexed on the Ask page first."
+    )
 
     strategies_cfg = [
-        {"name": "fixed-256",       "chunk_size": 256, "chunk_overlap": 0},
-        {"name": "fixed-512",       "chunk_size": 512, "chunk_overlap": 0},
-        {"name": "overlap-256-32",  "chunk_size": 256, "chunk_overlap": 32},
-        {"name": "overlap-512-64",  "chunk_size": 512, "chunk_overlap": 64},
-        {"name": "overlap-1024-128","chunk_size": 1024, "chunk_overlap": 128},
+        {"name": "fixed-256",        "chunk_size": 256,  "chunk_overlap": 0},
+        {"name": "fixed-512",        "chunk_size": 512,  "chunk_overlap": 0},
+        {"name": "overlap-256-32",   "chunk_size": 256,  "chunk_overlap": 32},
+        {"name": "overlap-512-64",   "chunk_size": 512,  "chunk_overlap": 64},
+        {"name": "overlap-1024-128", "chunk_size": 1024, "chunk_overlap": 128},
     ]
 
-    with st.expander("Strategies to compare"):
+    with st.expander("Strategies being compared"):
         for cfg in strategies_cfg:
             st.markdown(
-                f"- **{cfg['name']}** — size `{cfg['chunk_size']}`, "
+                f"- **{cfg['name']}** — chunk size `{cfg['chunk_size']}`, "
                 f"overlap `{cfg['chunk_overlap']}`"
             )
 
-    if st.button("▶ Run strategy comparison", use_container_width=True):
-        pipeline_ref = _get_pipeline(
-            settings["chunk_size"], settings["chunk_overlap"], settings["strategy"]
-        )
-        if pipeline_ref.indexed_chunk_count == 0:
-            st.warning("Index at least one PDF before running strategy comparison.")
+    if RAGPipeline is not None and st.button(
+        "▶ Run Strategy Comparison", use_container_width=True
+    ):
+        if not st.session_state.indexed_tmp_path or not Path(
+            st.session_state.indexed_tmp_path
+        ).exists():
+            st.warning(
+                "⚠️ No indexed PDF found. Upload a PDF on the Ask page first."
+            )
         else:
             metrics = EvaluationMetrics(dataset)
+            indexed_path = st.session_state.indexed_tmp_path
 
             def _factory(strategy_name: str, chunk_size: int, chunk_overlap: int):
                 chunk_strategy = "fixed" if chunk_overlap == 0 else "overlapping"
@@ -391,21 +503,17 @@ def _page_evaluation(settings: dict) -> None:
                     chunk_strategy=chunk_strategy,
                     top_k=settings["top_k"],
                 )
-                # Re-index the same file under the new chunking config.
-                if st.session_state.indexed_file:
-                    indexed_path = st.session_state.get("_last_indexed_path")
-                    if indexed_path and Path(indexed_path).exists():
-                        p.index_file(indexed_path)
+                p.index_file(indexed_path)
                 return p
 
-            with st.spinner("Comparing strategies (this may take a moment) …"):
+            with st.spinner("⏳ Running strategy comparison — this may take a minute …"):
                 try:
                     strategy_results = metrics.compare_chunking_strategies(
                         _factory, strategies_cfg
                     )
                     st.session_state.strategy_results = strategy_results
                 except Exception as exc:
-                    st.error(f"Comparison failed: {exc}")
+                    st.error(f"❌ Comparison failed: {exc}")
                     logger.exception("Strategy comparison error")
 
     if st.session_state.strategy_results:
@@ -423,7 +531,7 @@ def main() -> None:
     settings = _sidebar()
 
     page = st.sidebar.radio(
-        "Page",
+        "Navigate",
         options=["Ask a Question", "Evaluation"],
         index=0,
     )
